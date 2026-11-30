@@ -68,6 +68,14 @@
   .ctrl .val { font-size: 14px; font-weight: 700; color: var(--acc); min-width: 52px; text-align: right; }
   .ctrl .hint { font-size: 10px; color: var(--mut); margin-top: 2px; }
   input[type=range] { width: 100%; accent-color: var(--acc); margin-top: 6px; }
+  .horasrow { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 6px; }
+  .horasrow label { font-size: 10px; color: var(--mut); text-transform: uppercase; letter-spacing: 1px; }
+  .horasrow input[type=number] {
+    width: 100%; margin-top: 4px; padding: 9px 10px;
+    border: 1px solid var(--line); border-radius: 9px;
+    background: var(--card2); color: var(--txt);
+    font-size: 15px; font-weight: 700; font-variant-numeric: tabular-nums;
+  }
   .btn {
     width: 100%; border: none; border-radius: 10px; padding: 11px;
     font-size: 14px; font-weight: 700; cursor: pointer; margin-top: 6px;
@@ -149,6 +157,15 @@
     <div class="hint">Tiempo de respuesta del filtro en segundos (0.01–2.0)</div>
     <button class="btn pri" id="btnT">Enviar T</button>
   </div>
+  <div class="ctrl">
+    <div class="row"><span class="name">Cuenta-horas</span><span class="val" id="valHoras">00:00</span></div>
+    <div class="horasrow">
+      <label>Horas <input type="number" id="inpHoras" min="0" max="99999" step="1" value="0" inputmode="numeric"></label>
+      <label>Minutos <input type="number" id="inpMin" min="0" max="59" step="1" value="0" inputmode="numeric"></label>
+    </div>
+    <div class="hint">Carga el valor en el ESP32 y lo guarda en su memoria. Consultar (?) trae el valor actual.</div>
+    <button class="btn pri" id="btnHoras">Cargar horas</button>
+  </div>
   <div class="btnrow">
     <button class="btn pri" id="btnCfg">Consultar (?)</button>
     <button class="btn warn" id="btnReset">Reset horas (R)</button>
@@ -177,8 +194,9 @@
   <div class="help">
     <p><b>1.</b> Enciende el tacómetro y pulsa <b>Conectar</b>; elige el dispositivo <code>TACOMETRO</code>.</p>
     <p><b>2.</b> Los sliders modifican los parámetros; pulsa <b>Enviar</b> para aplicarlos al ESP32 (se guardan en su memoria).</p>
-    <p><b>3.</b> <b>Consultar (?)</b> pide la configuración actual; <b>Reset horas (R)</b> pone el cuenta-horas a 0:00.</p>
-    <p><b>4.</b> La telemetría llega cada 500 ms: <code>D:rpm_real,rpm_display,horas,min,ecu</code>.</p>
+    <p><b>3.</b> <b>Cargar horas</b> fija el cuenta-horas al valor indicado y lo guarda en el ESP32 (0–99999 h y 0–59 min). <b>Consultar (?)</b> trae la configuración y rellena los campos con las horas actuales.</p>
+    <p><b>4.</b> <b>Reset horas (R)</b> pone el cuenta-horas a 0:00.</p>
+    <p><b>5.</b> La telemetría llega cada 500 ms: <code>D:rpm_real,rpm_display,horas,min,ecu</code>.</p>
     <p><b>Requisito:</b> Chrome (Android) con BLE activo. Abre este archivo en Chrome o súbelo a cualquier hosting HTTPS. Si aparece "Web Bluetooth no disponible", usa un navegador/sitio con HTTPS.</p>
   </div>
 </details>
@@ -316,13 +334,27 @@ function setDot(state) {
   $('dot').className = state;
 }
 
+function horasTexto(h, m) {
+  return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0');
+}
+
+// Solo se llama al consultar (?) o al recibir la confirmación del ESP32,
+// nunca desde la telemetría: así no se pisan los valores que está escribiendo
+// el usuario en los campos.
+function setHorasUI(h, m) {
+  $('inpHoras').value = h;
+  $('inpMin').value = m;
+  $('valHoras').textContent = horasTexto(h, m);
+}
+
 function actualizar(datos) {
   const [rpmReal, rpmDisplay, hh, mm, ecu] = datos;
   lastRpm = rpmReal;
   $('numRpm').textContent = Math.round(rpmDisplay);
   $('numRpm').style.color = needleColor(rpmReal);
   $('stReal').textContent = Math.round(rpmReal);
-  $('stHoras').textContent = String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+  $('stHoras').textContent = horasTexto(hh, mm);
+  $('valHoras').textContent = horasTexto(hh, mm);
   const badge = $('stEcu');
   if (ecu === 1) { badge.textContent = 'ECU 2'; badge.className = 'badge ecu2'; }
   else if (ecu === 0) { badge.textContent = 'ECU 1'; badge.className = 'badge ecu1'; }
@@ -342,6 +374,9 @@ function procesarLinea(line) {
     }
   } else if (t.startsWith('OK:')) {
     log(t, 'ok');
+    const mhOk = /^OK:H:(\d+):(\d+)/.exec(t);
+    if (mhOk) setHorasUI(Number(mhOk[1]), Number(mhOk[2]));
+    else if (t === 'OK:HORAS_RESET') setHorasUI(0, 0);
   } else if (t.startsWith('CFG:')) {
     log(t, 'cfg');
     const m = /F=([\d.]+),P=([\d.]+),T=([\d.]+)/.exec(t);
@@ -363,6 +398,8 @@ function procesarLinea(line) {
       barridoActivo = Number(mw[1]) > 0;
       if (barridoActivo) simActivo = true;
     }
+    const mh = /H=(\d+):(\d+)/.exec(t);
+    if (mh) setHorasUI(Number(mh[1]), Number(mh[2]));
     actualizarSimUI();
   } else if (t.startsWith('ERR:')) {
     log(t, 'err');
@@ -470,6 +507,17 @@ bindSlider('inpT', 'valT', x => x.toFixed(3), () => {});
 $('btnF').addEventListener('click', () => enviar('F:' + Number($('inpF').value).toFixed(2)));
 $('btnP').addEventListener('click', () => enviar('P:' + Number($('inpP').value).toFixed(1)));
 $('btnT').addEventListener('click', () => enviar('T:' + Number($('inpT').value).toFixed(3)));
+$('btnHoras').addEventListener('click', () => {
+  const sh = $('inpHoras').value.trim();
+  const sm = $('inpMin').value.trim();
+  const h = Number(sh), m = Number(sm);
+  if (sh === '' || sm === '' || !Number.isInteger(h) || h < 0 || h > 99999 ||
+      !Number.isInteger(m) || m < 0 || m > 59) {
+    log('Horas inválidas: usar 0-99999 h y 0-59 min.', 'err');
+    return;
+  }
+  enviar('H:' + h + ':' + m);
+});
 $('btnCfg').addEventListener('click', () => enviar('?'));
 $('btnReset').addEventListener('click', () => {
   if (confirm('¿Resetear el cuenta-horas a 0:00?')) enviar('R');
