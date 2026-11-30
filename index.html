@@ -197,6 +197,7 @@
     <p><b>3.</b> <b>Cargar horas</b> fija el cuenta-horas al valor indicado y lo guarda en el ESP32 (0–99999 h y 0–59 min). <b>Consultar (?)</b> trae la configuración y rellena los campos con las horas actuales.</p>
     <p><b>4.</b> <b>Reset horas (R)</b> pone el cuenta-horas a 0:00.</p>
     <p><b>5.</b> La telemetría llega cada 500 ms: <code>D:rpm_real,rpm_display,horas,min,ecu</code>.</p>
+    <p>El dial reproduce la escala no lineal del firmware v2.1.0: 25 % hasta 3000, 15 % a 4000, 45 % a 5500 y 15 % final. Las zonas son 4000–5000 normal, 5000–5500 precaución y 5500–6000 roja.</p>
     <p><b>Requisito:</b> Chrome (Android) con BLE activo. Abre este archivo en Chrome o súbelo a cualquier hosting HTTPS. Si aparece "Web Bluetooth no disponible", usa un navegador/sitio con HTTPS.</p>
   </div>
 </details>
@@ -214,11 +215,37 @@ const TX_UUID = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
 
 const MAX_RPM = 6000;
 const START_DEG = -220;
-const SWEEP_DEG = 240;
+const SWEEP_DEG = 261.8;
+
+// Misma transformación por tramos que el firmware v2.1.0 (TABLA_ESCALA).
+ // Cada fracción es el recorrido ACUMULADO del dial al llegar a esa RPM.
+const ESCALA = [
+  { rpm:    0, frac: 0.00 },
+  { rpm: 3000, frac: 0.25 },
+  { rpm: 4000, frac: 0.40 },
+  { rpm: 5500, frac: 0.85 },
+  { rpm: 6000, frac: 1.00 },
+];
+
+// Mismo reparto de marcas que TABLA_GRADUACION en el firmware: las etiquetas
+// y las intermedias se definen en RPM reales y se ubican con angDeg().
+const GRADUACIONES = [
+  { rpm:    0, texto: '0' },   { rpm:  500 },
+  { rpm: 1000, texto: '1' },   { rpm: 1500 },
+  { rpm: 2000, texto: '2' },   { rpm: 2500 },
+  { rpm: 3000, texto: '3' },   { rpm: 3500 },
+  { rpm: 4000, texto: '4' },   { rpm: 4250 },
+  { rpm: 4500, texto: '4.5' }, { rpm: 4750 },
+  { rpm: 5000, texto: '5' },   { rpm: 5250 },
+  { rpm: 5500, texto: '5.5' }, { rpm: 5750 },
+  { rpm: 6000, texto: '6' },
+];
+
+// Umbrales del memo aeronáutico, iguales a los del firmware (provisionales).
 const ZONAS = [
-  { hasta: 3500, color: '#ffffff' },
+  { hasta: 4000, color: '#ffffff' },
   { hasta: 5000, color: '#00c000' },
-  { hasta: 5400, color: '#ffc800' },
+  { hasta: 5500, color: '#ffc800' },
   { hasta: 6000, color: '#f03030' },
 ];
 
@@ -235,26 +262,42 @@ const canvas = $('gauge');
 const ctx = canvas.getContext('2d');
 let gW = 0, gH = 0, gCX = 0, gCY = 0, gR = 0;
 
-function angDeg(rpm) { return START_DEG + (Math.max(0, Math.min(rpm, MAX_RPM)) / MAX_RPM) * SWEEP_DEG; }
+function fraccionEscala(rpm) {
+  const r = Math.max(0, Math.min(rpm, MAX_RPM));
+  for (let i = 1; i < ESCALA.length; i++) {
+    const a = ESCALA[i - 1], b = ESCALA[i];
+    if (r <= b.rpm) {
+      return a.frac + ((r - a.rpm) / (b.rpm - a.rpm)) * (b.frac - a.frac);
+    }
+  }
+  return 1;
+}
+
+function angDeg(rpm) { return START_DEG + fraccionEscala(rpm) * SWEEP_DEG; }
+
 function needleColor(rpm) {
+  if (rpm < ZONAS[0].hasta) return ZONAS[0].color;
   const c = ZONAS.find(z => rpm <= z.hasta);
-  return c ? c.color : '#f03030';
+  return c ? c.color : ZONAS[ZONAS.length - 1].color;
 }
 
 function resizeGauge() {
   const wrap = $('gaugeWrap').clientWidth - 28;
   gW = Math.min(wrap, 420);
   const dpr = window.devicePixelRatio || 1;
+  // El barrido llega hasta 41.8°, así que el extremo inferior baja 0.67·R.
+  // Con algo más de alto y el centro arriba, se ve el arco completo.
+  const alto = gW * 0.8;
   canvas.width = gW * dpr;
-  canvas.height = gW * 0.58 * dpr;
+  canvas.height = alto * dpr;
   canvas.style.width = gW + 'px';
-  canvas.style.height = gW * 0.58 + 'px';
+  canvas.style.height = alto + 'px';
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   gW = canvas.width / dpr;
   gH = canvas.height / dpr;
+  gR = Math.min(gW / 2 - 10, (gH - 20) / 1.7);
   gCX = gW / 2;
-  gCY = gH - 16;
-  gR = Math.min(gW / 2 - 8, gCY - 8);
+  gCY = gR + 10;
   drawGauge(lastRpm);
 }
 
@@ -277,34 +320,38 @@ function drawGauge(rpm) {
     prev = a2;
   }
 
-  // Tick de 1000 RPM
-  for (let k = 0; k <= 6; k++) {
-    const a = angDeg(k * 1000);
+  // Marcas definidas en RPM reales y ubicadas con la misma escala que la
+  // aguja. Las etiquetadas son más largas; las intermedias, cortas.
+  for (const g of GRADUACIONES) {
+    const a = angDeg(g.rpm);
     const c1 = Math.cos(rad(a)), s1 = Math.sin(rad(a));
+    const etiqueta = g.texto !== undefined;
     ctx.beginPath();
-    ctx.moveTo(gCX + c1 * (gR - 14), gCY + s1 * (gR - 14));
-    ctx.lineTo(gCX + c1 * (gR - 5), gCY + s1 * (gR - 5));
-    ctx.strokeStyle = 'rgba(255,255,255,.55)';
-    ctx.lineWidth = 2;
+    ctx.moveTo(gCX + c1 * (gR - (etiqueta ? 16 : 12)),
+               gCY + s1 * (gR - (etiqueta ? 16 : 12)));
+    ctx.lineTo(gCX + c1 * (gR - 4), gCY + s1 * (gR - 4));
+    ctx.strokeStyle = etiqueta ? 'rgba(255,255,255,.85)' : 'rgba(255,255,255,.45)';
+    ctx.lineWidth = etiqueta ? 2.2 : 1.4;
     ctx.stroke();
-    if (k % 2 === 0) {
-      ctx.fillStyle = 'rgba(232,238,245,.8)';
+    if (etiqueta) {
+      ctx.fillStyle = 'rgba(232,238,245,.85)';
       ctx.font = '600 11px system-ui';
       ctx.textAlign = 'center';
-      ctx.fillText((k * 1000 / 1000) + 'k', gCX + c1 * (gR - 26), gCY + s1 * (gR - 26) + 4);
+      ctx.fillText(g.texto, gCX + c1 * (gR - 30), gCY + s1 * (gR - 30) + 4);
     }
   }
 
-  // Aguja
+  // Aguja (color según zona, igual que en el firmware)
   const a = angDeg(rpm);
   const c = Math.cos(rad(a)), s = Math.sin(rad(a));
+  const colAguja = needleColor(rpm);
   ctx.beginPath();
   ctx.moveTo(gCX - c * 10, gCY - s * 10);
   ctx.lineTo(gCX + c * (gR - 24), gCY + s * (gR - 24));
-  ctx.strokeStyle = '#ff4040';
+  ctx.strokeStyle = colAguja;
   ctx.lineWidth = 5;
   ctx.lineCap = 'round';
-  ctx.shadowColor = 'rgba(255,64,64,.8)';
+  ctx.shadowColor = colAguja;
   ctx.shadowBlur = 10;
   ctx.stroke();
   ctx.shadowBlur = 0;
